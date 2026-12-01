@@ -177,6 +177,13 @@ def send_ntfy(cfg, title, body, priority="default", tags="", email=False):
     try:
         urllib.request.urlopen(req, timeout=10).close()
         return True
+    except urllib.error.HTTPError as e:
+        if e.code == 429 and "Email" in headers:
+            # Free ntfy.sh accounts get 5 emails a day; deliver the push instead of blocking the queue.
+            log("ntfy rejected the email (429, likely the daily email limit); sending as push only")
+            return send_ntfy(cfg, title, body, priority, tags, email=False)
+        log(f"ntfy send failed: {e}")
+        return False
     except (urllib.error.URLError, OSError) as e:
         log(f"ntfy send failed: {e}")
         return False
@@ -189,11 +196,13 @@ def queue_alert(db, title, body, priority="default", tags="", email=False):
 
 
 def flush_alerts(db, cfg):
+    """Send queued alerts in order. Returns False if one failed (the rest wait for the next try)."""
     for row in db.execute("SELECT * FROM pending_alerts ORDER BY id").fetchall():
         if not send_ntfy(cfg, row["title"], row["body"], row["priority"], row["tags"], bool(row["email"])):
-            return
+            return False
         db.execute("DELETE FROM pending_alerts WHERE id=?", (row["id"],))
         db.commit()
+    return True
 
 
 # ---------- Meraki ----------
@@ -389,6 +398,13 @@ def maybe_daily_summary(db, cfg):
 
 # ---------- daemon ----------
 
+# time.monotonic() stops while the machine sleeps (macOS and Linux) and wall-clock time doesn't,
+# so the difference between them across one loop is time spent asleep.
+SLEEP_GAP_SECONDS = 30
+# After a wake, Wi-Fi takes 10-20s to reassociate; failures in this window aren't outages.
+WAKE_GRACE_SECONDS = 60
+
+
 def run(cfg):
     db = open_db(cfg)
     targets = [t.strip() for t in cfg["ping"]["targets"].split(",") if t.strip()]
@@ -402,11 +418,34 @@ def run(cfg):
     fails, first_fail = 0, None
     next_meraki = time.monotonic()
     next_speed = time.monotonic() + 120
+    next_flush, flush_backoff = 0.0, 0
+    last_wall, last_mono = time.time(), time.monotonic()
+    grace_until = 0.0  # wall-clock
     log(f"netmon started; pinging {', '.join(targets)} every {interval}s"
         + (f"; resuming open outage since {local(open_outage['start'])}" if open_outage else ""))
 
     while True:
         started = time.monotonic()
+        now_wall = time.time()
+        slept = (now_wall - last_wall) - (started - last_mono)
+        if slept > SLEEP_GAP_SECONDS:
+            log(f"system was asleep for {fmt_dur(slept)}; ignoring ping failures for {WAKE_GRACE_SECONDS}s")
+            fails = 0
+            grace_until = now_wall + WAKE_GRACE_SECONDS
+            if open_outage:
+                # Nothing was observed while asleep, so end the outage at the last check before sleep.
+                end = datetime.fromtimestamp(last_wall, timezone.utc)
+                db.execute("UPDATE outages SET end=? WHERE id=?", (iso(end), open_outage["id"]))
+                db.commit()
+                dur = fmt_dur((end - parse(open_outage["start"])).total_seconds())
+                event(db, "outage", f"monitor slept during outage; recorded {dur} up to sleep")
+                queue_alert(db, "Outage tracking paused",
+                            f"Down from {local(open_outage['start'])} until at least {local(iso(end), '%H:%M')} "
+                            f"({dur}); this computer then slept, so the real end time is unknown",
+                            tags="zzz")
+                open_outage = None
+        last_wall, last_mono = now_wall, started
+
         online = any(ping(t) for t in targets)
 
         if online:
@@ -421,6 +460,8 @@ def run(cfg):
                             priority="high", tags="white_check_mark", email=True)
                 open_outage = None
             fails = 0
+        elif now_wall < grace_until:
+            pass  # just woke; the network is still reconnecting
         else:
             if fails == 0:
                 first_fail = utcnow()
@@ -437,7 +478,12 @@ def run(cfg):
                           priority="urgent", tags="rotating_light")
 
         if online:
-            flush_alerts(db, cfg)
+            if time.monotonic() >= next_flush:
+                if flush_alerts(db, cfg):
+                    flush_backoff = 0
+                else:  # back off instead of hammering ntfy every loop (it rate-limits with 429)
+                    flush_backoff = min(max(flush_backoff * 2, 60), 1800)
+                    next_flush = time.monotonic() + flush_backoff
             if use_meraki and time.monotonic() >= next_meraki:
                 try:
                     meraki_sync(db, cfg)
