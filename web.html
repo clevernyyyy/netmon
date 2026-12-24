@@ -1,0 +1,384 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>netmon</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #ffffff; --text: #1b1f24; --muted: #667085; --grid: #e6e8ec; --border: #e3e6ea;
+    --down: #2563eb; --up: #0d9488; --lat: #7c3aed; --bad: #dc2626; --bad-bg: rgba(220, 38, 38, .12);
+    --ok: #16a34a; --warn: #d97706;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1115; --card: #171a20; --text: #e6e8eb; --muted: #9aa3af; --grid: #262a33; --border: #262a33;
+      --down: #60a5fa; --up: #2dd4bf; --lat: #a78bfa; --bad: #f87171; --bad-bg: rgba(248, 113, 113, .16);
+      --ok: #4ade80; --warn: #fbbf24;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 1180px; margin: 0 auto; padding: 20px 16px 40px; }
+  header { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 16px; margin-bottom: 18px; }
+  h1 { font-size: 20px; margin: 0; letter-spacing: -.01em; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px;
+          font-weight: 600; font-size: 13px; background: var(--card); border: 1px solid var(--border); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .muted { color: var(--muted); }
+  .spacer { flex: 1; }
+  .range { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+  .range button { background: var(--card); color: var(--text); border: 0; padding: 6px 12px; font: inherit;
+                  cursor: pointer; border-left: 1px solid var(--border); }
+  .range button:first-child { border-left: 0; }
+  .range button[aria-pressed="true"] { background: var(--text); color: var(--bg); }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 16px; }
+  .tile, .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; }
+  .tile { padding: 12px 14px; }
+  .tile .label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+  .tile .value { font-size: 24px; font-weight: 650; margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .tile .sub { font-size: 12px; color: var(--muted); }
+  .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 520px), 1fr)); gap: 16px; }
+  .card { padding: 14px 16px 10px; margin-bottom: 16px; min-width: 0; }
+  .card h2 { font-size: 14px; margin: 0 0 2px; }
+  .card .desc { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
+  .chart { position: relative; width: 100%; height: 220px; }
+  .chart svg { display: block; width: 100%; height: 100%; }
+  .chart text { fill: var(--muted); font-size: 11px; }
+  .tip { position: absolute; pointer-events: none; background: var(--text); color: var(--bg); font-size: 12px;
+         padding: 6px 8px; border-radius: 6px; white-space: nowrap; display: none; z-index: 2;
+         font-variant-numeric: tabular-nums; }
+  .empty { display: flex; align-items: center; justify-content: center; height: 100%; color: var(--muted); }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 6px 8px; border-top: 1px solid var(--grid); }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; border-top: 0; }
+  .tablewrap { max-height: 320px; overflow: auto; }
+  .bad { color: var(--bad); font-weight: 600; }
+  footer { font-size: 12px; color: var(--muted); margin-top: 8px; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>netmon</h1>
+    <span class="pill" id="status"><span class="dot"></span><span>Loading…</span></span>
+    <span class="muted" id="checked"></span>
+    <span class="spacer"></span>
+    <div class="range" role="group" aria-label="Time range">
+      <button data-days="1">24h</button><button data-days="7">7d</button><button data-days="30">30d</button><button data-days="90">90d</button>
+    </div>
+  </header>
+
+  <section class="tiles" id="tiles"></section>
+
+  <section class="grid2">
+    <div class="card">
+      <h2>Latency</h2>
+      <div class="desc">Round trip from the MX to 8.8.8.8. Red bands are outages.</div>
+      <div class="legend"><span><i style="background:var(--lat)"></i>Latency (ms)</span><span><i style="background:var(--bad-bg);outline:1px solid var(--bad)"></i>Outage</span></div>
+      <div class="chart" id="c-latency"></div>
+    </div>
+    <div class="card">
+      <h2>Packet loss</h2>
+      <div class="desc">Worst loss in each interval. 100% means the line was down.</div>
+      <div class="legend"><span><i style="background:var(--bad)"></i>Loss (%)</span></div>
+      <div class="chart" id="c-loss"></div>
+    </div>
+    <div class="card">
+      <h2>Speed tests</h2>
+      <div class="desc" id="speed-desc">Measured from the monitor every hour.</div>
+      <div class="legend" id="speed-legend"><span><i style="background:var(--down)"></i>Download (Mbps)</span><span><i style="background:var(--up)"></i>Upload (Mbps)</span><span>Dashed: fitted trend, labelled with the average for this range</span></div>
+      <div class="chart" id="c-speed"></div>
+    </div>
+    <div class="card">
+      <h2>Data used per day</h2>
+      <div class="desc">All traffic through the MX's internet port.</div>
+      <div class="legend"><span><i style="background:var(--down)"></i>Download (GB)</span><span><i style="background:var(--up)"></i>Upload (GB)</span></div>
+      <div class="chart" id="c-usage"></div>
+    </div>
+  </section>
+
+  <section class="grid2">
+    <div class="card">
+      <h2>Outages</h2>
+      <div class="desc">Seen by the MX: 10-minute intervals with no data or at least 50% loss.</div>
+      <div class="tablewrap"><table id="t-meraki"></table></div>
+    </div>
+    <div class="card">
+      <h2>Outages seen by monitors</h2>
+      <div class="desc">Ping checks every 10 seconds. WAN = router reachable, internet not; LAN = router unreachable; UNKNOWN = not on the home network.</div>
+      <div class="tablewrap"><table id="t-local"></table></div>
+    </div>
+  </section>
+
+  <div class="card">
+    <h2>Speed test results</h2>
+    <div class="desc" id="speed-table-desc"></div>
+    <div class="tablewrap"><table id="t-speed"></table></div>
+  </div>
+
+  <div class="card">
+    <h2>Events</h2>
+    <div class="desc">Public IP changes, uplink status changes and slow speed tests.</div>
+    <div class="tablewrap"><table id="t-events"></table></div>
+  </div>
+
+  <footer id="footer"></footer>
+</main>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const NS = "http://www.w3.org/2000/svg";
+let days = 7, data = null;
+try { days = Number(localStorage.getItem("netmon-days")) || 7; } catch (e) {}
+
+const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+const t = (iso) => Date.parse(iso);
+const fmtTime = (ms, withDate = true) => new Date(ms).toLocaleString([], withDate
+  ? { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" } : { hour: "numeric", minute: "2-digit" });
+const fmtDur = (sec) => { sec = Math.round(sec); const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60);
+  return h ? `${h}h ${m}m` : `${m}m ${sec % 60}s`; };
+const pct = (v) => v == null ? "–" : (v >= 99.995 ? "100" : v.toFixed(2)) + "%";
+
+function el(tag, attrs = {}, parent) {
+  const e = document.createElementNS(NS, tag);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+  if (parent) parent.appendChild(e);
+  return e;
+}
+
+function niceMax(v) {
+  if (!(v > 0)) return 1;
+  const p = Math.pow(10, Math.floor(Math.log10(v))), n = v / p;
+  return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 2.5 ? 2.5 : n <= 5 ? 5 : 10) * p;
+}
+
+function timeTicks(x0, x1) {
+  const hour = 3600e3, spanH = (x1 - x0) / hour;
+  const step = [3, 6, 12, 24, 48, 72, 168, 336].find((s) => spanH / s <= 7) || 336;
+  const d = new Date(x0); d.setMinutes(0, 0, 0);
+  if (step >= 24) d.setHours(0); else d.setHours(Math.ceil(d.getHours() / step) * step);
+  const ticks = [];
+  for (let v = d.getTime(); v <= x1; v += step * hour) if (v >= x0) ticks.push(v);
+  return { ticks, daily: step >= 24 };
+}
+
+// series: [{label, color, points: [[ms, value|null]], bars?}], opts: {unit, max, bands, refs, barWidth}
+function chart(container, series, opts = {}) {
+  container.textContent = "";
+  const hasData = series.some((s) => s.points.some((p) => p[1] != null));
+  if (!hasData) { container.innerHTML = '<div class="empty">No data in this range yet</div>'; return; }
+  const W = container.clientWidth, H = container.clientHeight, m = { l: 44, r: 10, t: 8, b: 22 };
+  const x0 = opts.x0, x1 = opts.x1;
+  const vals = series.flatMap((s) => s.points.map((p) => p[1]).filter((v) => v != null));
+  const yMax = opts.max ?? niceMax(Math.max(...vals, ...(opts.refs || []).map((r) => r.y)) * 1.08);
+  const X = (v) => m.l + (v - x0) / (x1 - x0) * (W - m.l - m.r);
+  const Y = (v) => H - m.b - v / yMax * (H - m.t - m.b);
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, role: "img" }, container);
+
+  for (let i = 0; i <= 4; i++) {
+    const v = yMax * i / 4, y = Y(v);
+    el("line", { x1: m.l, x2: W - m.r, y1: y, y2: y, stroke: css("--grid") }, svg);
+    el("text", { x: m.l - 6, y: y + 4, "text-anchor": "end" }, svg).textContent =
+      (v >= 1000 ? (v / 1000).toFixed(v % 1000 ? 1 : 0) + "k" : +v.toFixed(v < 10 && v % 1 ? 1 : 0)) + (opts.unit || "");
+  }
+  const { ticks, daily } = timeTicks(x0, x1);
+  for (const v of ticks) el("text", { x: X(v), y: H - 6, "text-anchor": "middle" }, svg).textContent = daily
+    ? new Date(v).toLocaleDateString([], { month: "short", day: "numeric" })
+    : new Date(v).toLocaleTimeString([], { hour: "numeric" });
+
+  for (const [a, b] of opts.bands || []) {
+    const xa = X(Math.max(a, x0)), xb = X(Math.min(b, x1));
+    el("rect", { x: xa, y: m.t, width: Math.max(2, xb - xa), height: H - m.t - m.b, fill: css("--bad-bg") }, svg);
+  }
+  for (const r of opts.refs || []) {
+    el("line", { x1: m.l, x2: W - m.r, y1: Y(r.y), y2: Y(r.y), stroke: r.color, "stroke-dasharray": "4 4" }, svg);
+    el("text", { x: W - m.r - 4, y: Y(r.y) - 4, "text-anchor": "end" }, svg).textContent = r.label;
+  }
+
+  series.forEach((s, si) => {
+    if (s.bars) {
+      const slot = X(x0 + opts.barWidth) - X(x0), bw = Math.max(1, slot / series.length * 0.8);
+      for (const [x, v] of s.points) if (v != null)
+        el("rect", { x: X(x) + si * bw + slot * 0.1, y: Y(v), width: bw, height: Y(0) - Y(v), fill: s.color, rx: 1 }, svg);
+      return;
+    }
+    let d = "", pen = false;
+    for (const [x, v] of s.points) {
+      if (v == null) { pen = false; continue; }
+      d += (pen ? "L" : "M") + X(x).toFixed(1) + "," + Y(Math.min(v, yMax)).toFixed(1);
+      pen = true;
+    }
+    if (s.fill) el("path", { d: d + `L${X(s.points.at(-1)[0])},${Y(0)}L${X(s.points[0][0])},${Y(0)}Z`,
+                             fill: s.color, opacity: .15 }, svg);
+    if (!s.dotsOnly) el("path", { d, fill: "none", stroke: s.color, "stroke-width": 1.6, "stroke-linejoin": "round" }, svg);
+    if (s.dots) for (const [x, v] of s.points) if (v != null) el("circle", { cx: X(x), cy: Y(v), r: 2.4, fill: s.color }, svg);
+    if (s.fit) {
+      const pts = s.points.filter((p) => p[1] != null);
+      if (pts.length >= 2) {
+        const n = pts.length, mx = pts.reduce((a, p) => a + p[0], 0) / n, my = pts.reduce((a, p) => a + p[1], 0) / n;
+        const sxx = pts.reduce((a, p) => a + (p[0] - mx) ** 2, 0);
+        const slope = sxx ? pts.reduce((a, p) => a + (p[0] - mx) * (p[1] - my), 0) / sxx : 0;
+        const f = (x) => Math.max(0, Math.min(yMax, my + slope * (x - mx)));
+        const xa = pts[0][0], xb = pts[n - 1][0];
+        el("line", { x1: X(xa), y1: Y(f(xa)), x2: X(xb), y2: Y(f(xb)), stroke: s.color, "stroke-width": 2.2,
+                     "stroke-dasharray": "7 4", "stroke-linecap": "round" }, svg);
+        const lbl = el("text", { x: X(xb) - 4, y: Y(f(xb)) + (s.labelBelow ? 15 : -7), "text-anchor": "end",
+                                 "font-weight": 600 }, svg);
+        lbl.style.fill = s.color;
+        lbl.textContent = `${s.fit} avg ${Math.round(my)} Mbps`;
+      }
+    }
+  });
+
+  // hover: nearest point in each series
+  const cross = el("line", { y1: m.t, y2: H - m.b, stroke: css("--muted"), "stroke-dasharray": "2 3", visibility: "hidden" }, svg);
+  const tip = document.createElement("div"); tip.className = "tip"; container.appendChild(tip);
+  svg.addEventListener("mousemove", (ev) => {
+    const r = svg.getBoundingClientRect(), px = (ev.clientX - r.left) * W / r.width;
+    const xv = x0 + (px - m.l) / (W - m.l - m.r) * (x1 - x0);
+    const lines = []; let snap = null;
+    for (const s of series) {
+      let best = null;
+      for (const p of s.points) if (p[1] != null && (!best || Math.abs(p[0] - xv) < Math.abs(best[0] - xv))) best = p;
+      if (best) { snap = snap ?? best[0]; lines.push(`${s.label}: ${(+best[1]).toLocaleString(undefined, { maximumFractionDigits: 1 })}`); }
+    }
+    if (snap == null) return;
+    cross.setAttribute("x1", X(snap)); cross.setAttribute("x2", X(snap)); cross.setAttribute("visibility", "visible");
+    tip.textContent = ""; const head = document.createElement("div");
+    head.textContent = opts.barWidth ? new Date(snap).toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" }) : fmtTime(snap);
+    head.style.fontWeight = 600; tip.appendChild(head);
+    for (const l of lines) { const d = document.createElement("div"); d.textContent = l; tip.appendChild(d); }
+    tip.style.display = "block";
+    const left = (X(snap) / W) * r.width;
+    tip.style.left = Math.min(left + 10, r.width - tip.offsetWidth - 4) + "px"; tip.style.top = "6px";
+  });
+  svg.addEventListener("mouseleave", () => { tip.style.display = "none"; cross.setAttribute("visibility", "hidden"); });
+}
+
+function table(id, headers, rows, empty) {
+  const tbl = $(id); tbl.textContent = "";
+  if (!rows.length) { const tr = tbl.insertRow(); const td = tr.insertCell(); td.className = "muted"; td.textContent = empty; return; }
+  const hr = tbl.createTHead().insertRow();
+  for (const h of headers) { const th = document.createElement("th"); th.textContent = h; hr.appendChild(th); }
+  const body = tbl.createTBody();
+  for (const r of rows) { const tr = body.insertRow();
+    for (const c of r) { const td = tr.insertCell(); if (c && c.bad) { td.className = "bad"; td.textContent = c.text; } else td.textContent = c ?? ""; } }
+}
+
+function tile(label, value, sub) {
+  const d = document.createElement("div"); d.className = "tile";
+  for (const [cls, text] of [["label", label], ["value", value], ["sub", sub || ""]]) {
+    const e = document.createElement("div"); e.className = cls; e.textContent = text; d.appendChild(e);
+  }
+  return d;
+}
+
+function render() {
+  if (!data) return;
+  const now = t(data.generated), x0 = now - data.days * 86400e3;
+  const s = data.status, stale = !s.last_check || now - t(s.last_check) > 5 * 60e3;
+  const slow = data.speed_state && data.speed_state !== "normal";
+  const [color, text] = stale ? [css("--warn"), "Monitor not reporting"]
+    : s.online !== "1" ? [css("--bad"), "Offline"]
+    : slow ? [css("--warn"), data.speed_state === "severe" ? "Online · very slow" : "Online · slow"]
+    : [css("--ok"), "Online"];
+  $("status").querySelector(".dot").style.background = color;
+  $("status").lastElementChild.textContent = text;
+  $("checked").textContent = s.last_check ? "checked " + fmtTime(t(s.last_check)) : "";
+
+  const tiles = $("tiles"); tiles.textContent = "";
+  for (const [d, label] of [[1, "24 hours"], [7, "7 days"], [30, "30 days"], [90, "90 days"]])
+    tiles.appendChild(tile("Uptime · " + label, pct(data.uptime[d])));
+  const own = data.speed.filter((r) => !r[5]), imported = data.speed.filter((r) => r[5]);
+  const sources = [...new Set(imported.map((r) => r[5]))];
+  const last = own.at(-1);
+  tiles.appendChild(tile("Last speed test", last ? `${Math.round(last[1])} / ${Math.round(last[2])}` : "–",
+    last ? "Mbps down / up · " + fmtTime(t(last[0])) : "none in range"));
+  if (data.speed_interval_min) tiles.appendChild(tile("Speed tests", "every " + data.speed_interval_min + " min",
+    slow ? "testing more often: speeds are " + data.speed_state : "normal schedule"));
+  const lat = data.latency.map((r) => r[1]).filter((v) => v != null).sort((a, b) => a - b);
+  tiles.appendChild(tile("Median latency", lat.length ? lat[Math.floor(lat.length / 2)].toFixed(1) + " ms" : "–", "to 8.8.8.8"));
+
+  const bands = data.meraki_outages.map((o) => [t(o.start), t(o.end)]);
+  chart($("c-latency"), [{ label: "Latency ms", color: css("--lat"), points: data.latency.map((r) => [t(r[0]), r[1]]) }],
+        { x0, x1: now, unit: "", bands });
+  chart($("c-loss"), [{ label: "Loss %", color: css("--bad"), fill: true, points: data.latency.map((r) => [t(r[0]), r[2]]) }],
+        { x0, x1: now, max: 100, unit: "%" });
+  const refs = [], b = data.baseline;
+  if (b.down) refs.push({ y: b.down, label: (b.source === "plan" ? "plan " : "7-day median ") + Math.round(b.down) + " Mbps", color: css("--muted") });
+  chart($("c-speed"), [
+    ...(imported.length ? [
+      { label: "Imported download", color: css("--muted"), dots: true, dotsOnly: true, points: imported.map((r) => [t(r[0]), r[1]]) },
+      { label: "Imported upload", color: css("--grid"), dots: true, dotsOnly: true, points: imported.map((r) => [t(r[0]), r[2]]) }] : []),
+    { label: "Download", color: css("--down"), dots: true, dotsOnly: true, fit: "Download", points: own.map((r) => [t(r[0]), r[1]]) },
+    { label: "Upload", color: css("--up"), dots: true, dotsOnly: true, fit: "Upload", labelBelow: true, points: own.map((r) => [t(r[0]), r[2]]) },
+  ], { x0, x1: now, refs });
+  const lg = $("speed-legend"); lg.querySelector(".imported")?.remove();
+  if (sources.length) { const sp = document.createElement("span"); sp.className = "imported";
+    sp.innerHTML = '<i style="background:var(--muted)"></i>'; sp.append("Imported from " + sources.join(", ") + " (not in averages)"); lg.appendChild(sp); }
+  const servers = [...new Set(own.map((r) => r[4]))].filter(Boolean);
+  $("speed-desc").textContent = "Measured by the monitor every hour" + (servers.length ? " · " + servers.slice(0, 3).join(", ") : "");
+  const day = (d) => new Date(d + "T00:00:00").getTime();
+  chart($("c-usage"), [
+    { label: "Download GB", color: css("--down"), bars: true, points: data.usage.map((r) => [day(r[0]), r[1] / 1e9]) },
+    { label: "Upload GB", color: css("--up"), bars: true, points: data.usage.map((r) => [day(r[0]), r[2] / 1e9]) },
+  ], { x0: Math.min(x0, data.usage.length ? day(data.usage[0][0]) : x0), x1: now, unit: "", barWidth: 86400e3 });
+
+  table("t-meraki", ["Start", "End", "Duration"], data.meraki_outages.map((o) =>
+    [fmtTime(t(o.start)), fmtTime(t(o.end)), { bad: true, text: fmtDur((t(o.end) - t(o.start)) / 1000) }]),
+    "No outages in this range");
+  table("t-local", ["Start", "End", "Duration", "Type", "Source"], data.outages.map((o) => [fmtTime(t(o.start)),
+    o.end ? fmtTime(t(o.end)) : { bad: true, text: "ongoing" },
+    fmtDur(((o.end ? t(o.end) : now) - t(o.start)) / 1000), o.kind, o.source || "this monitor"]), "No outages in this range");
+  const th = data.speed_thresholds, frac = (r) => {
+    const fs = [[r[1], b.down], [r[2], b.up]].filter(([, base]) => base).map(([v, base]) => v / base);
+    return fs.length ? Math.min(...fs) : null; };
+  const avg = (i) => own.length ? Math.round(own.reduce((a, r) => a + r[i], 0) / own.length) : null;
+  $("speed-table-desc").textContent = (own.length
+    ? `${own.length} tests by this monitor · average ${avg(1)} down / ${avg(2)} up Mbps` : "No tests by this monitor yet")
+    + (imported.length ? ` · ${imported.length} imported from ${sources.join(", ")}, not in the average` : "")
+    + (b.source ? ` · % is the slower of download and upload against the ${b.source}` : "");
+  table("t-speed", ["Time", "Download", "Upload", "% of " + (b.source === "plan" ? "plan" : "normal"), "Ping", "Source", "Server"],
+    data.speed.slice().reverse().slice(0, 300).map((r) => {
+      const f = r[5] ? null : frac(r), p = f == null ? "–" : Math.round(f * 100) + "%";
+      return [fmtTime(t(r[0])), Math.round(r[1]) + " Mbps", Math.round(r[2]) + " Mbps",
+              f != null && f < th.degraded ? { bad: true, text: p } : p, r[3] == null ? "–" : Math.round(r[3]) + " ms",
+              r[5] || "this monitor", r[4] || ""];
+    }), "No speed tests in this range");
+  table("t-events", ["Time", "Event", "Detail"], data.events.map((e) => [fmtTime(t(e.ts)), e.kind.replace(/_/g, " "), e.detail]),
+    "No events in this range");
+
+  $("footer").textContent = (data.history_since ? "History since " + new Date(t(data.history_since)).toLocaleDateString() + ". " : "")
+    + "Updates every minute. Times are in this browser's time zone.";
+}
+
+async function load() {
+  document.querySelectorAll(".range button").forEach((b) => b.setAttribute("aria-pressed", String(+b.dataset.days === days)));
+  try {
+    const r = await fetch("/api/data?days=" + days, { cache: "no-store" });
+    if (!r.ok) throw new Error(r.status);
+    data = await r.json();
+    render();
+  } catch (e) {
+    $("status").querySelector(".dot").style.background = css("--warn");
+    $("status").lastElementChild.textContent = "Can't reach the monitor";
+  }
+}
+
+document.querySelectorAll(".range button").forEach((b) => b.addEventListener("click", () => {
+  days = +b.dataset.days;
+  try { localStorage.setItem("netmon-days", days); } catch (e) {}
+  load();
+}));
+let rt; addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(render, 150); });
+matchMedia("(prefers-color-scheme: dark)").addEventListener?.("change", render);
+load();
+setInterval(load, 60e3);
+</script>
+</body>
+</html>

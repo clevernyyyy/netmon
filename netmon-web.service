@@ -1,0 +1,18 @@
+[Unit]
+Description=netmon dashboard (read-only web page)
+After=netmon.service
+
+[Service]
+User=netmon
+Environment=HOME=/var/lib/netmon
+ExecStart=/usr/bin/python3 /opt/netmon/netmon.py --config /etc/netmon/netmon.ini serve
+Restart=always
+RestartSec=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/netmon
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

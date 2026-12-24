@@ -27,6 +27,7 @@ install_macos() {
 
   mkdir -p "$app" "$(dirname "$conf")" "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
   install -m 755 netmon.py "$app/netmon.py"
+  install -m 644 web.html "$app/web.html"
   [[ -f "$conf" ]] || install -m 644 "$(src_config)" "$conf"
   [[ -f "$HOME/.meraki_key" ]] || save_key "$HOME/.meraki_key" ""
 
@@ -72,20 +73,23 @@ install_linux() {
   id netmon &>/dev/null || useradd --system --home-dir /var/lib/netmon --shell /usr/sbin/nologin netmon
   install -d -o netmon -g netmon /var/lib/netmon
   install -D -m 755 netmon.py /opt/netmon/netmon.py
+  install -m 644 web.html /opt/netmon/web.html
   install -d /etc/netmon
-  [[ -f /etc/netmon/netmon.ini ]] || install -m 644 "$(src_config)" /etc/netmon/netmon.ini
+  [[ -f /etc/netmon/netmon.ini ]] || install -m 640 "$(src_config)" /etc/netmon/netmon.ini
   [[ -f /etc/netmon/env ]] || save_key /etc/netmon/env "MERAKI_DASHBOARD_API_KEY="
-  chown root:netmon /etc/netmon/env && chmod 640 /etc/netmon/env
+  # Both hold secrets (API key; ntfy token and email): readable only by root and the service
+  chown root:netmon /etc/netmon/env /etc/netmon/netmon.ini
+  chmod 640 /etc/netmon/env /etc/netmon/netmon.ini
 
   if ! command -v speedtest >/dev/null && ! command -v speedtest-cli >/dev/null; then
     echo "Installing speedtest-cli for speed tests"
     apt-get install -y speedtest-cli || echo "Could not install speedtest-cli; speed tests will be skipped"
   fi
 
-  install -m 644 netmon.service /etc/systemd/system/netmon.service
+  install -m 644 netmon.service netmon-web.service /etc/systemd/system/
   systemctl daemon-reload
-  systemctl enable netmon
-  systemctl restart netmon
+  systemctl enable netmon netmon-web
+  systemctl restart netmon netmon-web
 
   cat > /usr/local/bin/netmon <<'EOF'
 #!/bin/bash
@@ -94,7 +98,8 @@ EOF
   chmod 755 /usr/local/bin/netmon
 
   echo
-  echo "Installed (systemd service netmon)."
+  echo "Installed (systemd services netmon and netmon-web)."
+  echo "Dashboard: http://$(hostname -I | awk '{print $1}'):8080/  (port set in [web] in netmon.ini)"
   echo "Edit /etc/netmon/netmon.ini (ntfy_url, email), then: sudo systemctl restart netmon"
   echo "Logs:    journalctl -u netmon -f"
   echo "Command: netmon report"

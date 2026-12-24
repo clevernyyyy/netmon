@@ -5,6 +5,8 @@
   netmon.py report [--days N]         outages, uptime, and speed summary
   netmon.py export TABLE [--days N]   CSV to stdout (outages, speedtests, loss_latency, usage, events)
   netmon.py test-alert                send a test ntfy notification (and email, if configured)
+  netmon.py serve [--port N]          local web dashboard (read-only)
+  netmon.py import OTHER.db           merge Meraki history (loss_latency, usage) from another netmon database
 
 Collects:
   - local ping checks every few seconds -> outage start/end, alerts
@@ -43,9 +45,12 @@ else:
 DEFAULTS = {
     "meraki": {"serial": "", "network_id": "", "org_id": "", "probe_ip": "8.8.8.8", "interval_minutes": "10"},
     "ping": {"targets": "1.1.1.1, 8.8.8.8, 9.9.9.9", "interval_seconds": "10", "fail_threshold": "3"},
-    "speedtest": {"interval_minutes": "60", "expected_down_mbps": "", "expected_up_mbps": "", "slow_alert_percent": "50"},
+    "speedtest": {"interval_minutes": "60", "expected_down_mbps": "", "expected_up_mbps": "",
+                  "slow_alert_percent": "50", "degraded_interval_minutes": "15",
+                  "severe_percent": "10", "severe_interval_minutes": "5"},
     "alerts": {"ntfy_url": "", "ntfy_token": "", "email": "", "daily_summary_hour": "8"},
-    "storage": {"db": ""},
+    "storage": {"db": "", "retention_days": "90"},
+    "web": {"bind": "0.0.0.0", "port": "8080"},
 }
 
 SCHEMA = """
@@ -98,12 +103,45 @@ def load_config(path):
 
 
 def open_db(cfg):
-    path = os.path.expanduser(cfg["storage"]["db"] or DEFAULT_DB)
+    path = db_path(cfg)
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    db = sqlite3.connect(path)
+    db = sqlite3.connect(path, timeout=10)
     db.row_factory = sqlite3.Row
+    db.execute("PRAGMA journal_mode=WAL")  # lets the web dashboard read while the monitor writes
     db.executescript(SCHEMA)
+    for table in ("speedtests", "outages"):
+        if "source" not in [r[1] for r in db.execute(f"PRAGMA table_info({table})")]:
+            try:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN source TEXT")
+            except sqlite3.OperationalError as e:  # another netmon process added it first
+                if "duplicate column" not in str(e):
+                    raise
+    db.commit()
     return db
+
+
+def db_path(cfg):
+    return os.path.expanduser(cfg["storage"]["db"] or DEFAULT_DB)
+
+
+def prune(db, days):
+    """Delete data older than the retention window. Open outages are kept."""
+    cutoff = iso(utcnow() - timedelta(days=days))
+    n = 0
+    for table in ("loss_latency", "usage", "speedtests", "events"):
+        n += db.execute(f"DELETE FROM {table} WHERE ts < ?", (cutoff,)).rowcount
+    n += db.execute("DELETE FROM outages WHERE end IS NOT NULL AND end < ?", (cutoff,)).rowcount
+    db.commit()
+    if n:
+        log(f"pruned {n} rows older than {days} days")
+
+
+def maybe_prune(db, cfg):
+    days = cfg["storage"]["retention_days"]
+    today = datetime.now().strftime("%Y-%m-%d")
+    if days and kv_get(db, "last_prune") != today:
+        prune(db, int(days))
+        kv_set(db, "last_prune", today)
 
 
 def kv_get(db, k, default=None):
@@ -305,26 +343,80 @@ def speedtest():
     return None
 
 
+SPEED_LEVELS = ("normal", "degraded", "severe")
+
+
+def speed_baseline(db, cfg):
+    """Speeds a healthy line should reach: the plan from the config, else the median of the last 7 days."""
+    s = cfg["speedtest"]
+    if s["expected_down_mbps"] or s["expected_up_mbps"]:
+        return {"down": float(s["expected_down_mbps"] or 0) or None,
+                "up": float(s["expected_up_mbps"] or 0) or None, "source": "plan"}
+    rows = db.execute("SELECT down_mbps, up_mbps FROM speedtests WHERE ts >= ? AND source IS NULL",
+                      (iso(utcnow() - timedelta(days=7)),)).fetchall()
+    if len(rows) < 5:
+        return {"down": None, "up": None, "source": None}
+    med = lambda xs: sorted(xs)[len(xs) // 2]
+    return {"down": med([r[0] for r in rows]), "up": med([r[1] for r in rows]), "source": "7-day median"}
+
+
+def speed_level(down, up, base, cfg):
+    """(level, worst fraction of baseline) for one test."""
+    ratios = [v / b for v, b in ((down, base["down"]), (up, base["up"])) if b]
+    if not ratios:
+        return "normal", None
+    worst = min(ratios)
+    s = cfg["speedtest"]
+    if worst < float(s["severe_percent"]) / 100:
+        return "severe", worst
+    if worst < float(s["slow_alert_percent"]) / 100:
+        return "degraded", worst
+    return "normal", worst
+
+
+def speed_interval(cfg, level):
+    s = cfg["speedtest"]
+    key = {"normal": "interval_minutes", "degraded": "degraded_interval_minutes",
+           "severe": "severe_interval_minutes"}[level]
+    return int(s[key]) * 60
+
+
 def do_speedtest(db, cfg):
+    """Run one test, record it, alert on state changes. Returns seconds until the next test."""
+    level_before = kv_get(db, "speed_state", "normal")
     result = speedtest()
     if result is None:
         log("no speed test tool installed (install Ookla `speedtest` or `speedtest-cli`)")
-        return
+        return speed_interval(cfg, level_before)
     down, up, ping_ms, server = result
-    db.execute("INSERT OR REPLACE INTO speedtests VALUES(?, ?, ?, ?, ?)", (iso(utcnow()), down, up, ping_ms, server))
+    base = speed_baseline(db, cfg)  # before inserting, so a bad test doesn't drag the median down
+    db.execute("INSERT OR REPLACE INTO speedtests(ts, down_mbps, up_mbps, ping_ms, server) VALUES(?, ?, ?, ?, ?)",
+               (iso(utcnow()), down, up, ping_ms, server))
     db.commit()
-    log(f"speedtest: {down:.1f} down / {up:.1f} up Mbps, {ping_ms} ms ({server})")
+    level, worst = speed_level(down, up, base, cfg)
+    interval = speed_interval(cfg, level)
+    pct = f" ({worst:.1%} of {base['source']})" if worst is not None and worst < 0.1 else \
+          f" ({worst:.0%} of {base['source']})" if worst is not None else ""
+    log(f"speedtest: {down:.1f} down / {up:.1f} up Mbps, {ping_ms} ms ({server}){pct}; next in {interval // 60} min")
 
-    s = cfg["speedtest"]
-    pct = float(s["slow_alert_percent"]) / 100
-    slow = []
-    if s["expected_down_mbps"] and down < float(s["expected_down_mbps"]) * pct:
-        slow.append(f"download {down:.0f} of {s['expected_down_mbps']} Mbps")
-    if s["expected_up_mbps"] and up < float(s["expected_up_mbps"]) * pct:
-        slow.append(f"upload {up:.0f} of {s['expected_up_mbps']} Mbps")
-    if slow:
-        event(db, "slow_speed", ", ".join(slow))
-        queue_alert(db, "Internet is slow", "Speed test: " + ", ".join(slow), priority="high", tags="turtle")
+    if level != level_before:
+        kv_set(db, "speed_state", level)
+        if level == "normal":
+            since = kv_get(db, "speed_state_since")
+            took = f" after {fmt_dur((utcnow() - parse(since)).total_seconds())}" if since else ""
+            event(db, "speed_recovered", f"{down:.0f} / {up:.0f} Mbps{took}")
+            queue_alert(db, "Speeds back to normal", f"{down:.0f} down / {up:.0f} up Mbps{took}. "
+                        f"Testing every {interval // 60} min again.", tags="white_check_mark")
+        else:
+            if level_before == "normal":
+                kv_set(db, "speed_state_since", iso(utcnow()))
+            event(db, "slow_speed", f"{level}: {down:.0f} / {up:.0f} Mbps{pct}")
+            if SPEED_LEVELS.index(level) > SPEED_LEVELS.index(level_before):  # alert only when it gets worse
+                queue_alert(db, "Internet is slow" if level == "degraded" else "Internet is very slow",
+                            f"Speed test: {down:.0f} down / {up:.0f} up Mbps{pct}. "
+                            f"Testing every {interval // 60} min until it recovers.",
+                            priority="high", tags="turtle")
+    return interval
 
 
 # ---------- reporting ----------
@@ -347,7 +439,8 @@ def summary_text(db, days):
     since = utcnow() - timedelta(days=days)
     lines = []
 
-    outs = db.execute("SELECT * FROM outages WHERE start >= ? OR end IS NULL ORDER BY start", (iso(since),)).fetchall()
+    outs = db.execute("SELECT * FROM outages WHERE (start >= ? OR end IS NULL) AND source IS NULL ORDER BY start",
+                      (iso(since),)).fetchall()
     total = sum(((parse(o["end"]) if o["end"] else utcnow()) - parse(o["start"])).total_seconds() for o in outs)
     lines.append(f"Outages seen by this monitor: {len(outs)}, total {fmt_dur(total)}")
     for o in outs:
@@ -374,7 +467,8 @@ def summary_text(db, days):
         lines.append(f"Data used: {u['r'] / 1e9:.1f} GB down, {u['s'] / 1e9:.1f} GB up")
 
     sp = db.execute("SELECT count(*) AS n, avg(down_mbps) AS ad, min(down_mbps) AS mind, max(down_mbps) AS maxd, "
-                    "avg(up_mbps) AS au, min(up_mbps) AS minu FROM speedtests WHERE ts >= ?", (iso(since),)).fetchone()
+                    "avg(up_mbps) AS au, min(up_mbps) AS minu FROM speedtests WHERE ts >= ? AND source IS NULL",
+                    (iso(since),)).fetchone()
     if sp["n"]:
         lines.append(f"Speed tests ({sp['n']}): down avg {sp['ad']:.0f} Mbps (min {sp['mind']:.0f}, max {sp['maxd']:.0f}), "
                      f"up avg {sp['au']:.0f} Mbps (min {sp['minu']:.0f})")
@@ -398,6 +492,130 @@ def maybe_daily_summary(db, cfg):
 
 # ---------- daemon ----------
 
+# ---------- web dashboard ----------
+
+def meraki_uptime(db, since):
+    """(uptime %, bad runs) over 10-min Meraki buckets since `since`; uptime is None without data."""
+    n = db.execute("SELECT count(*) AS n FROM loss_latency WHERE ts >= ?", (iso(since),)).fetchone()["n"]
+    runs = outage_runs_from_meraki(db, since)
+    if not n:
+        return None, runs
+    bad = sum((parse(e) - parse(s)).total_seconds() for s, e in runs) / 600
+    return round(100 * (n - bad) / n, 2), runs
+
+
+def dashboard_data(db, cfg, days):
+    now = utcnow()
+    since = now - timedelta(days=days)
+    bucket = 600 if days <= 2 else 3600 if days <= 7 else 3 * 3600 if days <= 30 else 6 * 3600
+
+    latency = [list(r) for r in db.execute(
+        "SELECT min(ts), round(avg(latency_ms), 2), "
+        "max(CASE WHEN loss_pct IS NULL THEN 100 ELSE loss_pct END), round(avg(jitter_ms), 2) "
+        "FROM loss_latency WHERE ts >= ? GROUP BY CAST(strftime('%s', ts) AS INTEGER) / ? ORDER BY 1",
+        (iso(since), bucket))]
+    speed = [list(r) for r in db.execute(
+        "SELECT ts, round(down_mbps, 1), round(up_mbps, 1), round(ping_ms, 1), server "
+        ", source FROM speedtests WHERE ts >= ? ORDER BY ts", (iso(since),))]
+    usage = [list(r) for r in db.execute(
+        "SELECT date(ts, 'localtime') AS d, sum(received_bytes), sum(sent_bytes) "
+        "FROM usage WHERE ts >= ? GROUP BY d ORDER BY d", (iso(since),))]
+    outages = [dict(r) for r in db.execute(
+        "SELECT start, end, kind, source FROM outages WHERE start >= ? OR end IS NULL ORDER BY start DESC",
+        (iso(since),))]
+    events = [dict(r) for r in db.execute(
+        "SELECT ts, kind, detail FROM events WHERE ts >= ? AND kind != 'outage' ORDER BY ts DESC LIMIT 100",
+        (iso(since),))]
+
+    uptime = {d: meraki_uptime(db, now - timedelta(days=d))[0] for d in (1, 7, 30, 90)}
+    _, runs = meraki_uptime(db, since)
+    first = db.execute("SELECT min(ts) AS ts FROM loss_latency").fetchone()["ts"]
+    s = cfg["speedtest"]
+    return {
+        "generated": iso(now), "days": days, "bucket_seconds": bucket,
+        "status": {"online": kv_get(db, "online"), "last_check": kv_get(db, "last_check"),
+                   "wan1": kv_get(db, "wan1_status"),
+                   "open_outage": next((o["start"] for o in outages if not o["end"] and not o["source"]), None)},
+        "uptime": uptime, "history_since": first,
+        "speed_state": kv_get(db, "speed_state", "normal"),
+        "speed_interval_min": speed_interval(cfg, kv_get(db, "speed_state", "normal")) // 60
+        if int(cfg["speedtest"]["interval_minutes"]) else None,
+        "baseline": speed_baseline(db, cfg),
+        "speed_thresholds": {"degraded": float(cfg["speedtest"]["slow_alert_percent"]) / 100,
+                             "severe": float(cfg["speedtest"]["severe_percent"]) / 100},
+        "expected": {"down": float(s["expected_down_mbps"]) if s["expected_down_mbps"] else None,
+                     "up": float(s["expected_up_mbps"]) if s["expected_up_mbps"] else None},
+        "latency": latency, "speed": speed, "usage": usage,
+        "meraki_outages": [{"start": a, "end": b} for a, b in runs][::-1],
+        "outages": outages, "events": events,
+    }
+
+
+def serve(cfg, bind, port):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    page = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "web.html"), "rb").read()
+    uri = f"file:{urllib.parse.quote(db_path(cfg))}?mode=ro"
+
+    class Handler(BaseHTTPRequestHandler):
+        def send(self, code, body, ctype):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            url = urllib.parse.urlparse(self.path)
+            if url.path == "/":
+                return self.send(200, page, "text/html; charset=utf-8")
+            if url.path == "/api/data":
+                try:
+                    days = int(urllib.parse.parse_qs(url.query).get("days", ["7"])[0])
+                except ValueError:
+                    days = 7
+                days = min(max(days, 1), 90)
+                db = sqlite3.connect(uri, uri=True, timeout=10)
+                db.row_factory = sqlite3.Row
+                try:
+                    body = json.dumps(dashboard_data(db, cfg, days)).encode()
+                finally:
+                    db.close()
+                return self.send(200, body, "application/json")
+            self.send(404, b"not found", "text/plain")
+
+        def log_message(self, format, *args):  # noqa: A002 (matches the base class signature)
+            pass  # keep the journal for monitoring events
+
+    log(f"dashboard on http://{bind}:{port}/")
+    ThreadingHTTPServer((bind, port), Handler).serve_forever()
+
+
+def import_history(db, other_path, label=None):
+    """Merge history from another netmon database; existing rows win.
+
+    Meraki-sourced tables (loss_latency, usage) describe the line itself and merge as-is. With a label,
+    the other monitor's own speed tests and outages are imported too, tagged with that label as their
+    source so the dashboard shows them apart and leaves them out of this monitor's averages.
+    """
+    db.execute("ATTACH DATABASE ? AS other", (other_path,))
+    for table in ("loss_latency", "usage"):
+        n = db.execute(f"INSERT OR IGNORE INTO {table} SELECT * FROM other.{table}").rowcount
+        print(f"{table}: imported {n} rows")
+    if label:
+        n = db.execute("INSERT OR IGNORE INTO speedtests(ts, down_mbps, up_mbps, ping_ms, server, source) "
+                       "SELECT ts, down_mbps, up_mbps, ping_ms, server, ? FROM other.speedtests", (label,)).rowcount
+        print(f"speedtests: imported {n} rows as '{label}'")
+        n = db.execute("INSERT INTO outages(start, end, kind, source) SELECT o.start, o.end, o.kind, ? "
+                       "FROM other.outages o WHERE o.end IS NOT NULL AND NOT EXISTS "
+                       "(SELECT 1 FROM outages x WHERE x.start = o.start AND x.source IS ?)", (label, label)).rowcount
+        print(f"outages: imported {n} rows as '{label}'")
+    db.commit()
+    db.execute("DETACH DATABASE other")
+
+
 # time.monotonic() stops while the machine sleeps (macOS and Linux) and wall-clock time doesn't,
 # so the difference between them across one loop is time spent asleep.
 SLEEP_GAP_SECONDS = 30
@@ -418,9 +636,11 @@ def run(cfg):
     fails, first_fail = 0, None
     next_meraki = time.monotonic()
     next_speed = time.monotonic() + 120
+    speed_every = speed_every and speed_interval(cfg, kv_get(db, "speed_state", "normal"))
     next_flush, flush_backoff = 0.0, 0
     last_wall, last_mono = time.time(), time.monotonic()
     grace_until = 0.0  # wall-clock
+    last_state, next_heartbeat = None, 0.0
     log(f"netmon started; pinging {', '.join(targets)} every {interval}s"
         + (f"; resuming open outage since {local(open_outage['start'])}" if open_outage else ""))
 
@@ -447,6 +667,10 @@ def run(cfg):
         last_wall, last_mono = now_wall, started
 
         online = any(ping(t) for t in targets)
+        if online != last_state or time.monotonic() >= next_heartbeat:
+            kv_set(db, "last_check", iso(utcnow()))
+            kv_set(db, "online", "1" if online else "0")
+            last_state, next_heartbeat = online, time.monotonic() + 60
 
         if online:
             if open_outage:
@@ -492,11 +716,12 @@ def run(cfg):
                 next_meraki = time.monotonic() + meraki_every
             if speed_every and time.monotonic() >= next_speed:
                 try:
-                    do_speedtest(db, cfg)
+                    speed_every = do_speedtest(db, cfg)
                 except Exception as e:
                     log(f"speedtest failed: {e}")
                 next_speed = time.monotonic() + speed_every
             maybe_daily_summary(db, cfg)
+            maybe_prune(db, cfg)
 
         time.sleep(max(0, interval - (time.monotonic() - started)))
 
@@ -513,6 +738,12 @@ def main():
     e.add_argument("table", choices=["outages", "speedtests", "loss_latency", "usage", "events"])
     e.add_argument("--days", type=int, default=30)
     sub.add_parser("test-alert")
+    sv = sub.add_parser("serve")
+    sv.add_argument("--bind")
+    sv.add_argument("--port", type=int)
+    im = sub.add_parser("import")
+    im.add_argument("other_db")
+    im.add_argument("--label", help="also import that monitor's speed tests and outages, tagged with this name")
     args = p.parse_args()
 
     cfg = load_config(args.config)
@@ -532,6 +763,11 @@ def main():
         if rows:
             w.writerow(rows[0].keys())
             w.writerows([tuple(r) for r in rows])
+    elif args.cmd == "serve":
+        open_db(cfg).close()  # create the database and WAL files if the monitor hasn't yet
+        serve(cfg, args.bind or cfg["web"]["bind"], args.port or int(cfg["web"]["port"]))
+    elif args.cmd == "import":
+        import_history(open_db(cfg), args.other_db, args.label)
     elif args.cmd == "test-alert":
         ok = send_ntfy(cfg, "netmon test", "If you can read this, alerts work.", tags="tada", email=True)
         print("sent" if ok else "failed")
