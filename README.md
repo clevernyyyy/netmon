@@ -40,6 +40,16 @@ The installer asks for the API key and stores it outside the repo (`~/.meraki_ke
 
 On Linux the installer also starts `netmon-web`, a read-only page at `http://<pi-address>:8080/` with uptime, latency, packet loss, speed tests, daily data use, outages and events for 24 hours to 90 days. It needs no internet access, so it still works during an outage. It has no login, so it's visible to anyone on your LAN. On macOS, run `netmon serve` to start it by hand.
 
+### HTTPS
+
+`sudo ./make-cert.sh <pi-address> [more addresses or names]` creates a private certificate authority for your home network and an HTTPS certificate for the dashboard, then switches the dashboard to HTTPS on the same port. The CA's name constraints only allow the /24 networks and names you pass, so it can't be used to impersonate other sites. Install the CA once on each device from `https://<pi-address>:8080/ca.crt`:
+
+- macOS: open the file, add it to the System keychain, then set "When using this certificate" to Always Trust.
+- iPhone/iPad: open the link in Safari, install the profile in Settings, then turn on full trust under Settings > General > About > Certificate Trust Settings.
+- Android: Settings > Security > Encryption & credentials > Install a certificate > CA certificate.
+
+Re-run the script to renew the certificate (it lasts 825 days, the most Apple devices accept).
+
 Data older than `retention_days` (default 90) is deleted once a day. Use `netmon import other.db` to merge Meraki history from another netmon database, for example when moving from a Mac to a Pi.
 
 ## Usage

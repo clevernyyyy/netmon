@@ -50,7 +50,7 @@ DEFAULTS = {
                   "severe_percent": "10", "severe_interval_minutes": "5", "wifi_interface": ""},
     "alerts": {"ntfy_url": "", "ntfy_token": "", "email": "", "daily_summary_hour": "8"},
     "storage": {"db": "", "retention_days": "90"},
-    "web": {"bind": "0.0.0.0", "port": "8080"},
+    "web": {"bind": "0.0.0.0", "port": "8080", "tls_cert": "", "tls_key": "", "tls_ca": ""},
 }
 
 SCHEMA = """
@@ -622,6 +622,8 @@ def serve(cfg, bind, port):
     uri = f"file:{urllib.parse.quote(db_path(cfg))}?mode=ro"
 
     class Handler(BaseHTTPRequestHandler):
+        timeout = 30  # drop clients that stall (including mid-TLS-handshake)
+
         def send(self, code, body, ctype):
             self.send_response(code)
             self.send_header("Content-Type", ctype)
@@ -635,6 +637,8 @@ def serve(cfg, bind, port):
             url = urllib.parse.urlparse(self.path)
             if url.path == "/":
                 return self.send(200, page, "text/html; charset=utf-8")
+            if url.path == "/ca.crt" and ca_cert:  # public CA certificate, for installing on devices
+                return self.send(200, ca_cert, "application/x-x509-ca-cert")
             if url.path == "/api/data":
                 try:
                     days = int(urllib.parse.parse_qs(url.query).get("days", ["7"])[0])
@@ -653,8 +657,27 @@ def serve(cfg, bind, port):
         def log_message(self, format, *args):  # noqa: A002 (matches the base class signature)
             pass  # keep the journal for monitoring events
 
-    log(f"dashboard on http://{bind}:{port}/")
-    ThreadingHTTPServer((bind, port), Handler).serve_forever()
+    class Server(ThreadingHTTPServer):
+        daemon_threads = True
+
+        def handle_error(self, request, client_address):
+            # e.g. a browser trying plain http on the TLS port; one line instead of a traceback
+            log(f"dashboard: request from {client_address[0]} failed: {sys.exc_info()[1]}")
+
+    w = cfg["web"]
+    ca_cert = open(w["tls_ca"], "rb").read() if w["tls_ca"] else None
+    server = Server((bind, port), Handler)
+    scheme = "http"
+    if w["tls_cert"] and w["tls_key"]:
+        import ssl
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.load_cert_chain(w["tls_cert"], w["tls_key"])
+        # Handshake in the request thread, so a slow or plain-http client can't stall accept()
+        server.socket = ctx.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
+        scheme = "https"
+    log(f"dashboard on {scheme}://{bind}:{port}/")
+    server.serve_forever()
 
 
 def import_history(db, other_path, label=None):

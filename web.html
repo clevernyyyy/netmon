@@ -33,11 +33,12 @@
                   cursor: pointer; border-left: 1px solid var(--border); }
   .range button:first-child { border-left: 0; }
   .range button[aria-pressed="true"] { background: var(--text); color: var(--bg); }
-  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 16px; }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(118px, 1fr)); gap: 10px; margin-bottom: 16px; }
   .tile, .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; }
-  .tile { padding: 12px 14px; }
-  .tile .label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
-  .tile .value { font-size: 24px; font-weight: 650; margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .tile { padding: 10px 12px; min-width: 0; }
+  .tile .label, .tile .value, .tile .sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tile .label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+  .tile .value { font-size: 20px; font-weight: 650; margin-top: 2px; font-variant-numeric: tabular-nums; }
   .tile .sub { font-size: 12px; color: var(--muted); }
   .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 520px), 1fr)); gap: 16px; }
   .card { padding: 14px 16px 10px; margin-bottom: 16px; min-width: 0; }
@@ -149,6 +150,10 @@ const fmtTime = (ms, withDate = true) => new Date(ms).toLocaleString([], withDat
   ? { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" } : { hour: "numeric", minute: "2-digit" });
 const fmtDur = (sec) => { sec = Math.round(sec); const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60);
   return h ? `${h}h ${m}m` : `${m}m ${sec % 60}s`; };
+// Today: just the time; otherwise a short date and time
+const fmtShort = (ms) => new Date(ms).toDateString() === new Date().toDateString()
+  ? new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
+  : new Date(ms).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 const pct = (v) => v == null ? "–" : (v >= 99.995 ? "100" : v.toFixed(2)) + "%";
 
 function el(tag, attrs = {}, parent) {
@@ -299,18 +304,18 @@ function render() {
   $("checked").textContent = s.last_check ? "checked " + fmtTime(t(s.last_check)) : "";
 
   const tiles = $("tiles"); tiles.textContent = "";
-  for (const [d, label] of [[1, "24 hours"], [7, "7 days"], [30, "30 days"], [90, "90 days"]])
-    tiles.appendChild(tile("Uptime · " + label, pct(data.uptime[d])));
+  for (const [d, label] of [[1, "24h"], [7, "7d"], [30, "30d"], [90, "90d"]])
+    tiles.appendChild(tile("Uptime · " + label, pct(data.uptime[d]), "MX, 10-min checks"));
   const wired = data.speed.filter((r) => r[6] === "wired"), wifi = data.speed.filter((r) => r[6] === "wifi");
-  for (const [label, rows] of [["Last wired test", wired], ["Last Wi-Fi test", wifi]]) {
+  for (const [label, rows] of [["Wired", wired], ["Wi-Fi", wifi]]) {
     const last = rows.at(-1);
     tiles.appendChild(tile(label, last ? `${Math.round(last[1])} / ${Math.round(last[2])}` : "–",
-      last ? "Mbps down / up · " + fmtTime(t(last[0])) + (last[5] ? " · " + last[5] : "") : "none in range"));
+      last ? "Mbps · " + fmtShort(t(last[0])) + (last[5] ? " · " + last[5] : "") : "none in range"));
   }
-  if (data.speed_interval_min) tiles.appendChild(tile("Speed tests", "every " + data.speed_interval_min + " min",
-    slow ? "testing more often: " + slowPaths.map((p) => NAMES[p] + " " + st[p]).join(", ") : "normal schedule"));
+  if (data.speed_interval_min) tiles.appendChild(tile("Test interval", data.speed_interval_min + " min",
+    slow ? slowPaths.map((p) => NAMES[p] + " " + st[p]).join(", ") : "normal"));
   const lat = data.latency.map((r) => r[1]).filter((v) => v != null).sort((a, b) => a - b);
-  tiles.appendChild(tile("Median latency", lat.length ? lat[Math.floor(lat.length / 2)].toFixed(1) + " ms" : "–", "to 8.8.8.8"));
+  tiles.appendChild(tile("Latency", lat.length ? lat[Math.floor(lat.length / 2)].toFixed(1) + " ms" : "–", "median to 8.8.8.8"));
 
   const bands = data.meraki_outages.map((o) => [t(o.start), t(o.end)]);
   chart($("c-latency"), [{ label: "Latency ms", color: css("--lat"), points: data.latency.map((r) => [t(r[0]), r[1]]) }],
