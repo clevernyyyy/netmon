@@ -47,7 +47,7 @@ DEFAULTS = {
     "ping": {"targets": "1.1.1.1, 8.8.8.8, 9.9.9.9", "interval_seconds": "10", "fail_threshold": "3"},
     "speedtest": {"interval_minutes": "60", "expected_down_mbps": "", "expected_up_mbps": "",
                   "slow_alert_percent": "50", "degraded_interval_minutes": "15",
-                  "severe_percent": "10", "severe_interval_minutes": "5"},
+                  "severe_percent": "10", "severe_interval_minutes": "5", "wifi_interface": ""},
     "alerts": {"ntfy_url": "", "ntfy_token": "", "email": "", "daily_summary_hour": "8"},
     "storage": {"db": "", "retention_days": "90"},
     "web": {"bind": "0.0.0.0", "port": "8080"},
@@ -109,15 +109,23 @@ def open_db(cfg):
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA journal_mode=WAL")  # lets the web dashboard read while the monitor writes
     db.executescript(SCHEMA)
-    for table in ("speedtests", "outages"):
-        if "source" not in [r[1] for r in db.execute(f"PRAGMA table_info({table})")]:
-            try:
-                db.execute(f"ALTER TABLE {table} ADD COLUMN source TEXT")
-            except sqlite3.OperationalError as e:  # another netmon process added it first
-                if "duplicate column" not in str(e):
-                    raise
+    for table, column in (("speedtests", "source"), ("outages", "source"), ("speedtests", "path")):
+        add_column(db, table, column)
+    # Tests recorded before paths existed: macOS networkQuality ran over Wi-Fi here, everything else was wired.
+    db.execute("UPDATE speedtests SET path = CASE WHEN server LIKE 'Apple networkQuality%' THEN 'wifi' "
+               "ELSE 'wired' END WHERE path IS NULL")
     db.commit()
     return db
+
+
+def add_column(db, table, column):
+    if column in [r[1] for r in db.execute(f"PRAGMA table_info({table})")]:
+        return
+    try:
+        db.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
+    except sqlite3.OperationalError as e:  # another netmon process added it first
+        if "duplicate column" not in str(e):
+            raise
 
 
 def db_path(cfg):
@@ -323,37 +331,66 @@ def run_json(cmd, timeout=180):
     return json.loads(out.stdout)
 
 
-def speedtest():
-    """Returns (down_mbps, up_mbps, ping_ms, server) or None if no tool is installed."""
+def default_interface():
+    if IS_MAC:
+        return mac_physical_route()[1]
+    out = subprocess.run(["ip", "route", "show", "default"], capture_output=True, text=True).stdout.split()
+    return out[out.index("dev") + 1] if "dev" in out else None
+
+
+def interface_ip(iface):
+    out = subprocess.run(["ip", "-4", "-o", "addr", "show", "dev", iface], capture_output=True, text=True).stdout.split()
+    return out[out.index("inet") + 1].split("/")[0] if "inet" in out else None
+
+
+def interface_kind(iface):
+    """'wifi' or 'wired' for a network interface, None if unknown."""
+    if not iface:
+        return None
+    if not IS_MAC:
+        return "wifi" if os.path.exists(f"/sys/class/net/{iface}/wireless") else "wired"
+    out = subprocess.run(["networksetup", "-listallhardwareports"], capture_output=True, text=True).stdout
+    for block in out.split("\n\n"):
+        if f"Device: {iface}" in block:
+            return "wifi" if "Wi-Fi" in block or "AirPort" in block else "wired"
+    return None
+
+
+def speedtest(iface=None):
+    """(down_mbps, up_mbps, ping_ms, server, interface) over `iface` (default route if None), or None if
+    no tool is installed."""
+    iface = iface or default_interface()
     st = shutil.which("speedtest")
     if st and "Ookla" in subprocess.run([st, "--version"], capture_output=True, text=True).stdout:
-        d = run_json([st, "--format=json", "--accept-license", "--accept-gdpr"])
+        d = run_json([st, "--format=json", "--accept-license", "--accept-gdpr"] + (["-I", iface] if iface else []))
         return (d["download"]["bandwidth"] * 8 / 1e6, d["upload"]["bandwidth"] * 8 / 1e6,
-                d["ping"]["latency"], d["server"]["name"])
+                d["ping"]["latency"], d["server"]["name"], iface)
     st = shutil.which("speedtest-cli") or st
     if st:
-        d = run_json([st, "--json", "--secure"])
-        return d["download"] / 1e6, d["upload"] / 1e6, d["ping"], d["server"]["sponsor"]
+        ip = interface_ip(iface) if iface and not IS_MAC else None
+        d = run_json([st, "--json", "--secure"] + (["--source", ip] if ip else []))
+        return d["download"] / 1e6, d["upload"] / 1e6, d["ping"], d["server"]["sponsor"], iface
     if shutil.which("networkQuality"):
         # Bind to the physical interface so a connected VPN doesn't cap the result.
-        iface = mac_physical_route()[1]
         d = run_json(["networkQuality", "-c", "-s"] + (["-I", iface] if iface else []))
         server = f"Apple networkQuality ({iface})" if iface else "Apple networkQuality"
-        return d["dl_throughput"] / 1e6, d["ul_throughput"] / 1e6, d.get("base_rtt"), server
+        return d["dl_throughput"] / 1e6, d["ul_throughput"] / 1e6, d.get("base_rtt"), server, iface
     return None
 
 
 SPEED_LEVELS = ("normal", "degraded", "severe")
+PATH_NAMES = {"wired": "Wired", "wifi": "Wi-Fi"}
 
 
-def speed_baseline(db, cfg):
-    """Speeds a healthy line should reach: the plan from the config, else the median of the last 7 days."""
+def speed_baseline(db, cfg, path="wired"):
+    """Speeds a healthy path should reach. Wired: the plan from the config, else its 7-day median.
+    Wi-Fi: always its own 7-day median, from this monitor's radio only (another device's Wi-Fi differs)."""
     s = cfg["speedtest"]
-    if s["expected_down_mbps"] or s["expected_up_mbps"]:
+    if path == "wired" and (s["expected_down_mbps"] or s["expected_up_mbps"]):
         return {"down": float(s["expected_down_mbps"] or 0) or None,
                 "up": float(s["expected_up_mbps"] or 0) or None, "source": "plan"}
-    rows = db.execute("SELECT down_mbps, up_mbps FROM speedtests WHERE ts >= ? AND source IS NULL",
-                      (iso(utcnow() - timedelta(days=7)),)).fetchall()
+    rows = db.execute("SELECT down_mbps, up_mbps FROM speedtests WHERE ts >= ? AND source IS NULL AND path = ?",
+                      (iso(utcnow() - timedelta(days=7)), path)).fetchall()
     if len(rows) < 5:
         return {"down": None, "up": None, "source": None}
     med = lambda xs: sorted(xs)[len(xs) // 2]
@@ -381,41 +418,67 @@ def speed_interval(cfg, level):
     return int(s[key]) * 60
 
 
-def do_speedtest(db, cfg):
-    """Run one test, record it, alert on state changes. Returns seconds until the next test."""
-    level_before = kv_get(db, "speed_state", "normal")
-    result = speedtest()
-    if result is None:
-        log("no speed test tool installed (install Ookla `speedtest` or `speedtest-cli`)")
-        return speed_interval(cfg, level_before)
-    down, up, ping_ms, server = result
-    base = speed_baseline(db, cfg)  # before inserting, so a bad test doesn't drag the median down
-    db.execute("INSERT OR REPLACE INTO speedtests(ts, down_mbps, up_mbps, ping_ms, server) VALUES(?, ?, ?, ?, ?)",
-               (iso(utcnow()), down, up, ping_ms, server))
+def record_speedtest(db, cfg, path, down, up, ping_ms, server):
+    """Store one test and alert when this path's state changes. Returns the path's new level."""
+    name = PATH_NAMES[path]
+    level_before = kv_get(db, f"speed_state_{path}", "normal")
+    base = speed_baseline(db, cfg, path)  # before inserting, so a bad test doesn't drag the median down
+    db.execute("INSERT OR REPLACE INTO speedtests(ts, down_mbps, up_mbps, ping_ms, server, path) "
+               "VALUES(?, ?, ?, ?, ?, ?)", (iso(utcnow()), down, up, ping_ms, server, path))
     db.commit()
     level, worst = speed_level(down, up, base, cfg)
-    interval = speed_interval(cfg, level)
     pct = f" ({worst:.1%} of {base['source']})" if worst is not None and worst < 0.1 else \
           f" ({worst:.0%} of {base['source']})" if worst is not None else ""
-    log(f"speedtest: {down:.1f} down / {up:.1f} up Mbps, {ping_ms} ms ({server}){pct}; next in {interval // 60} min")
+    log(f"speedtest {path}: {down:.1f} down / {up:.1f} up Mbps, {ping_ms} ms ({server}){pct}")
+    if level == level_before:
+        return level
 
-    if level != level_before:
-        kv_set(db, "speed_state", level)
-        if level == "normal":
-            since = kv_get(db, "speed_state_since")
-            took = f" after {fmt_dur((utcnow() - parse(since)).total_seconds())}" if since else ""
-            event(db, "speed_recovered", f"{down:.0f} / {up:.0f} Mbps{took}")
-            queue_alert(db, "Speeds back to normal", f"{down:.0f} down / {up:.0f} up Mbps{took}. "
-                        f"Testing every {interval // 60} min again.", tags="white_check_mark")
-        else:
-            if level_before == "normal":
-                kv_set(db, "speed_state_since", iso(utcnow()))
-            event(db, "slow_speed", f"{level}: {down:.0f} / {up:.0f} Mbps{pct}")
-            if SPEED_LEVELS.index(level) > SPEED_LEVELS.index(level_before):  # alert only when it gets worse
-                queue_alert(db, "Internet is slow" if level == "degraded" else "Internet is very slow",
-                            f"Speed test: {down:.0f} down / {up:.0f} up Mbps{pct}. "
-                            f"Testing every {interval // 60} min until it recovers.",
-                            priority="high", tags="turtle")
+    kv_set(db, f"speed_state_{path}", level)
+    subject = "Internet" if path == "wired" else "Wi-Fi"
+    if level == "normal":
+        since = kv_get(db, f"speed_state_since_{path}")
+        took = f" after {fmt_dur((utcnow() - parse(since)).total_seconds())}" if since else ""
+        event(db, "speed_recovered", f"{name}: {down:.0f} / {up:.0f} Mbps{took}")
+        queue_alert(db, f"{subject} speeds back to normal", f"{name} {down:.0f} down / {up:.0f} up Mbps{took}.",
+                    tags="white_check_mark")
+        return level
+    if level_before == "normal":
+        kv_set(db, f"speed_state_since_{path}", iso(utcnow()))
+    event(db, "slow_speed", f"{name} {level}: {down:.0f} / {up:.0f} Mbps{pct}")
+    if SPEED_LEVELS.index(level) > SPEED_LEVELS.index(level_before):  # alert only when it gets worse
+        hint = ""
+        if path == "wifi" and kv_get(db, "speed_state_wired", "normal") == "normal":
+            hint = " Wired is fine, so this is a Wi-Fi problem, not your ISP."
+        queue_alert(db, f"{subject} is {'slow' if level == 'degraded' else 'very slow'}",
+                    f"{name} speed test: {down:.0f} down / {up:.0f} up Mbps{pct}. Testing more often until it "
+                    f"recovers.{hint}", priority="high", tags="turtle")
+    return level
+
+
+def do_speedtest(db, cfg):
+    """Test the default path, then Wi-Fi if configured. Returns seconds until the next round, shortened
+    while either path is slow."""
+    wifi_iface = cfg["speedtest"]["wifi_interface"]
+    levels, tested = [], set()
+    for iface in [None] + ([wifi_iface] if wifi_iface else []):
+        try:
+            result = speedtest(iface)
+        except Exception as e:  # e.g. Wi-Fi not connected; keep testing the other path
+            log(f"speedtest {iface or 'default'} failed: {e}")
+            continue
+        if result is None:
+            log("no speed test tool installed (install Ookla `speedtest` or `speedtest-cli`)")
+            break
+        down, up, ping_ms, server, used = result
+        if used in tested:
+            continue
+        tested.add(used)
+        path = interface_kind(used) or ("wifi" if iface else "wired")
+        levels.append(record_speedtest(db, cfg, path, down, up, ping_ms, server))
+    overall = max(levels, key=SPEED_LEVELS.index) if levels else kv_get(db, "speed_state", "normal")
+    kv_set(db, "speed_state", overall)
+    interval = speed_interval(cfg, overall)
+    log(f"next speed test in {interval // 60} min")
     return interval
 
 
@@ -516,7 +579,7 @@ def dashboard_data(db, cfg, days):
         (iso(since), bucket))]
     speed = [list(r) for r in db.execute(
         "SELECT ts, round(down_mbps, 1), round(up_mbps, 1), round(ping_ms, 1), server "
-        ", source FROM speedtests WHERE ts >= ? ORDER BY ts", (iso(since),))]
+        ", source, path FROM speedtests WHERE ts >= ? ORDER BY ts", (iso(since),))]
     usage = [list(r) for r in db.execute(
         "SELECT date(ts, 'localtime') AS d, sum(received_bytes), sum(sent_bytes) "
         "FROM usage WHERE ts >= ? GROUP BY d ORDER BY d", (iso(since),))]
@@ -540,7 +603,8 @@ def dashboard_data(db, cfg, days):
         "speed_state": kv_get(db, "speed_state", "normal"),
         "speed_interval_min": speed_interval(cfg, kv_get(db, "speed_state", "normal")) // 60
         if int(cfg["speedtest"]["interval_minutes"]) else None,
-        "baseline": speed_baseline(db, cfg),
+        "baseline": {p: speed_baseline(db, cfg, p) for p in PATH_NAMES},
+        "speed_states": {p: kv_get(db, f"speed_state_{p}", "normal") for p in PATH_NAMES},
         "speed_thresholds": {"degraded": float(cfg["speedtest"]["slow_alert_percent"]) / 100,
                              "severe": float(cfg["speedtest"]["severe_percent"]) / 100},
         "expected": {"down": float(s["expected_down_mbps"]) if s["expected_down_mbps"] else None,
