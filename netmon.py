@@ -50,7 +50,8 @@ DEFAULTS = {
                   "severe_percent": "10", "severe_interval_minutes": "5", "wifi_interface": ""},
     "alerts": {"ntfy_url": "", "ntfy_token": "", "email": "", "daily_summary_hour": "8"},
     "storage": {"db": "", "retention_days": "90"},
-    "web": {"bind": "0.0.0.0", "port": "8080", "tls_cert": "", "tls_key": "", "tls_ca": ""},
+    "web": {"bind": "0.0.0.0", "port": "8080", "tls_cert": "", "tls_key": "", "tls_ca": "",
+            "public_url": "", "redirect_ports": ""},
 }
 
 SCHEMA = """
@@ -677,7 +678,39 @@ def serve(cfg, bind, port):
         server.socket = ctx.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
         scheme = "https"
     log(f"dashboard on {scheme}://{bind}:{port}/")
+    for rport in w["redirect_ports"].replace(",", " ").split():
+        start_redirect(bind, int(rport), w["public_url"], port if scheme == "https" else None)
     server.serve_forever()
+
+
+def start_redirect(bind, port, public_url, https_port):
+    """Answer plain http on `port` with a redirect: to public_url if set, else https on the same host."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Redirect(BaseHTTPRequestHandler):
+        timeout = 10
+
+        def do_GET(self):
+            if public_url:
+                base = public_url.rstrip("/")
+            else:
+                host = (self.headers.get("Host") or "").rsplit(":", 1)[0] or "localhost"
+                base = f"https://{host}" + ("" if https_port in (None, 443) else f":{https_port}")
+            self.send_response(301)
+            self.send_header("Location", base + self.path)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        do_HEAD = do_GET
+
+        def log_message(self, format, *args):  # noqa: A002
+            pass
+
+    srv = ThreadingHTTPServer((bind, port), Redirect)
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    log(f"redirecting http://{bind}:{port}/ to {public_url or 'https'}")
 
 
 def import_history(db, other_path, label=None):

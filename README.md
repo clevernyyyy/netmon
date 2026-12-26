@@ -42,7 +42,9 @@ On Linux the installer also starts `netmon-web`, a read-only page at `http://<pi
 
 ### HTTPS
 
-`sudo ./make-cert.sh <pi-address> [more addresses or names]` creates a private certificate authority for your home network and an HTTPS certificate for the dashboard, then switches the dashboard to HTTPS on the same port. The CA's name constraints only allow the /24 networks and names you pass, so it can't be used to impersonate other sites. Install the CA once on each device from `https://<pi-address>:8080/ca.crt`:
+**With a domain on Cloudflare (recommended, no warnings on any device):** add an A record such as `netmon.example.com` pointing to the Pi's LAN address (DNS only, grey cloud), create an API token with Zone > DNS > Edit for that zone, then run `sudo ./setup-letsencrypt.sh netmon.example.com < token-file`. It installs certbot, waits until the domain is live in public DNS, gets a Let's Encrypt certificate by DNS validation (nothing is exposed to the internet), and moves the dashboard to `https://netmon.example.com` with ports 80 and 8080 redirecting there. certbot renews it automatically.
+
+**Without a domain:** `sudo ./make-cert.sh <pi-address> [more addresses or names]` creates a private certificate authority for your home network and an HTTPS certificate for the dashboard, then switches the dashboard to HTTPS on the same port. The CA's name constraints only allow the /24 networks and names you pass, so it can't be used to impersonate other sites. Install the CA once on each device from `https://<pi-address>:8080/ca.crt`:
 
 - macOS: open the file, add it to the System keychain, then set "When using this certificate" to Always Trust.
 - iPhone/iPad: open the link in Safari, install the profile in Settings, then turn on full trust under Settings > General > About > Certificate Trust Settings.
